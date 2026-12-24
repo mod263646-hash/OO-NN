@@ -1,0 +1,122 @@
+name: APK
+on:
+  push:
+    paths: [game-banao-github.zip, apk-input.zip, .github/workflows/apk.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Build APK
+        run: |
+          cat > make.py <<'PY'
+          import os, shutil, subprocess, zipfile, zlib
+          from xml.sax.saxutils import escape
+          JAVA = '''package com.gamebanao;
+          import android.content.*;
+          import android.net.Uri;
+          import android.webkit.*;
+          public class Main extends android.app.Activity {
+            ValueCallback<Uri[]> pick; java.io.OutputStream out; Uri saved;
+            protected void onCreate(android.os.Bundle b) {
+              super.onCreate(b);
+              WebView v = new WebView(this);
+              WebSettings s = v.getSettings();
+              s.setJavaScriptEnabled(true); s.setDomStorageEnabled(true); s.setAllowFileAccess(true);
+              s.setMediaPlaybackRequiresUserGesture(false);
+              v.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView w, WebResourceRequest r) {
+                  if (!"appassets.androidplatform.net".equals(r.getUrl().getHost())) return null;
+                  String f = r.getUrl().getLastPathSegment();
+                  try { return new WebResourceResponse(f.endsWith(".png") ? "image/png" : "text/html", "utf-8", getAssets().open(f)); }
+                  catch (Exception e) { return null; }
+                }
+              });
+              v.setWebChromeClient(new WebChromeClient() {
+                @Override public android.graphics.Bitmap getDefaultVideoPoster() {
+                  return android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+                }
+                @Override public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (pick != null) pick.onReceiveValue(null);
+                  pick = cb;
+                  Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                  i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE);
+                  startActivityForResult(i, 1);
+                  return true;
+                }
+              });
+              v.addJavascriptInterface(new Object() {
+                @JavascriptInterface public boolean begin(String name) {
+                  try {
+                    ContentValues c = new ContentValues(); c.put("_display_name", name);
+                    saved = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, c);
+                    out = getContentResolver().openOutputStream(saved); return true;
+                  } catch (Exception e) { return false; }
+                }
+                @JavascriptInterface public boolean add(String data) {
+                  try { out.write(android.util.Base64.decode(data, 0)); return true; } catch (Exception e) { return false; }
+                }
+                @JavascriptInterface public boolean end() {
+                  try { out.close(); return true; } catch (Exception e) { return false; }
+                }
+              }, "Android");
+              setContentView(v);
+              v.loadUrl("START");
+            }
+            protected void onActivityResult(int q, int code, Intent d) {
+              if (pick == null) return;
+              Uri[] u = null;
+              if (code == RESULT_OK && d != null) {
+                ClipData c = d.getClipData();
+                if (c != null) { u = new Uri[c.getItemCount()]; for (int i = 0; i < u.length; i++) u[i] = c.getItemAt(i).getUri(); }
+                else if (d.getData() != null) u = new Uri[]{ d.getData() };
+              }
+              pick.onReceiveValue(u); pick = null;
+            }
+          }'''
+          MANIFEST = '''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.INTERNET"/>
+          <application android:label="@string/app_name" android:icon="@drawable/icon">
+          <activity android:name=".Main" android:exported="true" android:screenOrientation="ORIENT" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+          <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+          </activity></application></manifest>'''
+          def build(src, out, appid, name, icon, orient, start, files):
+              root = 'build_' + out
+              main = root + '/app/src/main/'
+              for d in ('java/com/gamebanao', 'assets', 'res/drawable', 'res/values'):
+                  os.makedirs(main + d, exist_ok=True)
+              def w(p, t): open(root + '/' + p, 'w', encoding='utf-8').write(t)
+              for f in files:
+                  if os.path.exists(src + '/' + f): shutil.copy(src + '/' + f, main + 'assets/')
+              shutil.copy(src + '/' + icon, main + 'res/drawable/icon.png')
+              q = escape(name).replace('\\', '\\\\').replace("'", "\\'").replace('"', '\\"')
+              w('settings.gradle', "pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}\ndependencyResolutionManagement{repositories{google();mavenCentral()}}\ninclude ':app'\n")
+              w('build.gradle', "plugins{id 'com.android.application' version '8.5.2' apply false}\n")
+              w('app/build.gradle', "plugins{id 'com.android.application'}\nandroid{namespace 'com.gamebanao'\ncompileSdk 34\ndefaultConfig{applicationId '%s'\nminSdk 29\ntargetSdk 34\nversionCode 1\nversionName '1.0'}}\n" % appid)
+              w('app/src/main/res/values/strings.xml', '<resources><string name="app_name">"%s"</string></resources>' % q)
+              w('app/src/main/AndroidManifest.xml', MANIFEST.replace('ORIENT', orient))
+              w('app/src/main/java/com/gamebanao/Main.java', JAVA.replace('START', start))
+              subprocess.run(['gradle', 'assembleDebug', '--no-daemon'], cwd=root, check=True)
+              shutil.copy(root + '/app/build/outputs/apk/debug/app-debug.apk', 'out/' + out + '.apk')
+          os.makedirs('out', exist_ok=True)
+          if os.path.exists('game-banao-github.zip'):
+              zipfile.ZipFile('game-banao-github.zip').extractall('tool')
+              build('tool', 'JD-GAME-BUILD', 'com.gamebanao.jd', 'JD GAME BUILD', 'icon-512.png', 'sensorLandscape', 'https://appassets.androidplatform.net/index.html', ['index.html'])
+          if os.path.exists('apk-input.zip'):
+              zipfile.ZipFile('apk-input.zip').extractall('in')
+              name = open('in/name.txt', encoding='utf-8').read().strip() or 'Game'
+              o = 'portrait' if os.path.exists('in/orient.txt') and open('in/orient.txt').read().strip() == 'portrait' else 'sensorLandscape'
+              build('in', 'game', 'com.gamebanao.g%d' % zlib.crc32(name.encode()), name, 'icon.png', o, 'file:///android_asset/game.html', ['game.html', 'intro.mp4', 'loading.mp4'])
+          PY
+          python3 make.py
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "apk-${{ github.run_number }}" out/*.apk --title "APK ${{ github.run_number }}" --notes "APK"
